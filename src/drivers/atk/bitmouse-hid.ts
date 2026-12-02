@@ -14,26 +14,31 @@ import {
   bitmouseEncodePollingRate,
   bitmouseEncodeSensorMode,
   bitmouseEncodeRequest,
+  bitmouseLimitAccepts,
+  bitmouseLimitMax,
+  bitmouseLimitOptions,
   bitmouseSetDpiRequest,
   bitmouseSetFarDistanceRequest,
   bitmouseSetFlagRequest,
   bitmouseSetLiftOffRequest,
+  bitmouseSetProfileRequest,
+  bitmouseSetSilentHeightRequest,
   bitmouseSetSensorModeRequest,
   bitmouseSetSleepRequest,
   BITMOUSE_ADDRESS,
   BITMOUSE_ADDRESS_DATA_OFFSET,
   BITMOUSE_COMMAND,
   BITMOUSE_DPI_BLOCK_CHUNK,
+  BITMOUSE_DEFAULT_CAPABILITIES,
   BITMOUSE_DPI_RANGES,
   BITMOUSE_LENGTHS,
-  BITMOUSE_LIFT_OFF_MAX_CODE,
-  BITMOUSE_LIFT_OFF_MIN_CODE,
   BITMOUSE_POLLING_RATES,
   BITMOUSE_PRODUCTS,
   BITMOUSE_REPORT_ID,
   BITMOUSE_TARGET,
   BITMOUSE_USAGE,
   BITMOUSE_USAGE_PAGE,
+  type BitmouseCapabilities,
   type BitmouseConfig,
   type BitmouseDpiBlock,
   type BitmouseProduct,
@@ -58,29 +63,20 @@ import { VENDOR_ID } from "../vendors.ts";
 
 const REPLY_TIMEOUT_MS = 700;
 const WRITE_SETTLE_MS = 120;
-
-/**
- * Debounce is written as a raw byte with no documented ceiling; 15 ms matches
- * the rest of the ATK range. Only 4 and 8 ms have been exercised on hardware.
- */
-const DEBOUNCE_MAX_MS = 15;
-const SLEEP_SECONDS: readonly number[] = [30, 60, 120, 300, 600, 1800];
-const SLEEP_MIN_SECONDS = 30;
-const SLEEP_MAX_SECONDS = 0xffff;
+/** A profile switch reloads every setting, so the first read waits for it. */
+const PROFILE_SETTLE_MS = 500;
 
 type LiftOffDistance = NonNullable<MouseStatus["liftOffDistance"]>;
 
 /**
- * The register runs 1 to 11 (0.7 mm to 1.7 mm in tenths), which the vendor
- * software exposes as a slider. MouseStatus carries three stops, so the shared
- * control writes the ends and the middle and reports anything the vendor app
- * left in between by which stop it is nearest.
+ * MouseStatus carries Low, Medium and High, so a model's lift-off stops take
+ * those names in order: two stops are Low and High, three add Medium. A slider
+ * reports a level the vendor app left between stops by the stop it is nearest.
  */
-const LIFT_OFF_LEVELS: ReadonlyArray<readonly [code: number, name: LiftOffDistance]> = [
-  [1, "Low"],
-  [4, "Medium"],
-  [11, "High"],
-];
+function liftOffName(stopIndex: number, stopCount: number): LiftOffDistance {
+  if (stopIndex === 0) return "Low";
+  return stopIndex === stopCount - 1 ? "High" : "Medium";
+}
 
 export class AtkBitmouseHidClient {
   readonly canDisableSleep = false;
@@ -89,6 +85,7 @@ export class AtkBitmouseHidClient {
   private queue: Promise<unknown> = Promise.resolve();
   private lastStatus: MouseStatus | null = null;
   private dpiBlock: BitmouseDpiBlock | null = null;
+  private identityConfirmed = false;
 
   constructor(device: HIDDevice) {
     this.device = device;
@@ -116,6 +113,7 @@ export class AtkBitmouseHidClient {
   async close(): Promise<void> {
     this.lastStatus = null;
     this.dpiBlock = null;
+    this.identityConfirmed = false;
     if (this.device.opened) await this.device.close();
   }
 
@@ -132,16 +130,25 @@ export class AtkBitmouseHidClient {
     return this.product?.receiver ?? false;
   }
 
+  private get dpiRange() {
+    return BITMOUSE_DPI_RANGES[this.product?.sensor ?? "PAW3950Ultra"];
+  }
+
+  /** What this model can do; a device missing from the table gets the ATK ZERO's. */
+  private get capabilities(): BitmouseCapabilities {
+    return this.product?.capabilities ?? BITMOUSE_DEFAULT_CAPABILITIES;
+  }
+
   maxDpi(): number {
-    return BITMOUSE_DPI_RANGES[this.product?.sensor ?? "PAW3950Ultra"].max;
+    return this.dpiRange.max;
   }
 
   getSleepOptions(): readonly number[] {
-    return SLEEP_SECONDS;
+    return bitmouseLimitOptions(this.capabilities.sleep);
   }
 
   getDebounceMaxMs(): number {
-    return DEBOUNCE_MAX_MS;
+    return bitmouseLimitMax(this.capabilities.debounce);
   }
 
   getSupportedPollingRates(): number[] {
@@ -149,11 +156,12 @@ export class AtkBitmouseHidClient {
   }
 
   getDpiOptions(): number[] {
-    return bitmouseDpiOptions(BITMOUSE_DPI_RANGES[this.product?.sensor ?? "PAW3950Ultra"]);
+    return bitmouseDpiOptions(this.dpiRange);
   }
 
   async readStatus(live = false): Promise<MouseStatus> {
     await this.open();
+    await this.requireExpectedMouse();
     const config = await this.readConfig();
     const battery = await this.readByte(BITMOUSE_COMMAND.getBatteryLevel, BITMOUSE_LENGTHS.getBatteryLevel);
     const charging = await this.readByte(
@@ -178,8 +186,11 @@ export class AtkBitmouseHidClient {
     const sensorMode = bitmouseDecodeSensorMode(
       await this.readAddressByte(BITMOUSE_ADDRESS.sensorModel) ?? -1,
     );
-    const longRangeByte = await this.readAddressByte(BITMOUSE_ADDRESS.farDistance);
+    const longRangeByte = this.capabilities.longRange
+      ? await this.readAddressByte(BITMOUSE_ADDRESS.farDistance)
+      : null;
     const longRange = longRangeByte === null ? null : longRangeByte === 1;
+    const profileCount = this.capabilities.profiles;
 
     const usable = this.dpiBlock ? bitmouseEnabledStages(this.dpiBlock) : [];
     const stages = usable.map((stage) => stage.x);
@@ -198,9 +209,9 @@ export class AtkBitmouseHidClient {
           ? {
             maxStages: usable.length,
             countEditable: false,
-            minDpi: BITMOUSE_DPI_RANGES[this.product?.sensor ?? "PAW3950Ultra"].min,
+            minDpi: this.dpiRange.min,
             maxDpi: this.maxDpi(),
-            stepDpi: 10,
+            stepDpi: this.dpiRange.segments[0]!.step,
           }
           : undefined,
       },
@@ -212,9 +223,11 @@ export class AtkBitmouseHidClient {
       activeDpiStage: activeStage,
       pollingRateHz: config?.pollingRateHz ?? 0,
       supportedPollingRates: this.getSupportedPollingRates(),
-      activeProfile: config ? config.profile : null,
+      // With a profile count the shared selector is shown and numbers profiles from 1.
+      activeProfile: config ? config.profile + (profileCount ? 1 : 0) : null,
+      ...(profileCount ? { profileCount } : {}),
       connectionType: this.isWireless() ? "Wireless" : "Wired",
-      connectionDetail: this.isWireless() ? "2.4 GHz receiver" : "Wired USB",
+      connectionDetail: this.isWireless() ? this.product?.receiverName ?? "2.4 GHz receiver" : "Wired USB",
       motionSync: config?.motionSync ?? null,
       rippleControl: config?.rippleControl ?? null,
       debounceMs: config?.debounceMs ?? null,
@@ -225,7 +238,7 @@ export class AtkBitmouseHidClient {
       sensorModeEditable: sensorMode !== null,
       longRangeMode: longRange,
       liftOffDistance: this.decodeLiftOff(config),
-      supportedLiftOffDistances: ["Low", "Medium", "High"],
+      supportedLiftOffDistances: this.liftOffLevels().map(([, name]) => name),
       liftOffScale: this.liftOffScale(config),
       firmware: await this.readFirmware(),
     };
@@ -292,7 +305,8 @@ export class AtkBitmouseHidClient {
   }
 
   private async writeStage(index: number, dpi: number): Promise<number> {
-    const range = BITMOUSE_DPI_RANGES[this.product?.sensor ?? "PAW3950Ultra"];
+    // Any whole number in the sensor's range; the step list only shapes the UI's options.
+    const range = this.dpiRange;
     if (!Number.isInteger(dpi) || dpi < range.min || dpi > range.max) {
       throw new Error(`${dpi.toLocaleString()} is not a supported DPI value.`);
     }
@@ -332,11 +346,19 @@ export class AtkBitmouseHidClient {
    * sends it as { height: 0, offsetCalibration: level - 1 }.
    */
   async setLiftOffDistance(value: LiftOffDistance): Promise<LiftOffDistance> {
-    const level = LIFT_OFF_LEVELS.find(([, name]) => name === value)?.[0];
+    const levels = this.liftOffLevels();
+    const level = levels.find(([, name]) => name === value)?.[0];
     if (level === undefined) {
       throw new Error(`This mouse does not support a ${value.toLowerCase()} lift-off distance.`);
     }
-    await this.write(bitmouseSetLiftOffRequest(level));
+    if (this.capabilities.liftOff.kind === "millimetres") {
+      // The first argument is the config block's unknown parameter (byte 3), which
+      // differs by profile; send it back unchanged, changing only the millimetre byte.
+      const config = await this.readConfig();
+      await this.write(bitmouseSetSilentHeightRequest(config?.unknownParam ?? 0, level - 1));
+    } else {
+      await this.write(bitmouseSetLiftOffRequest(level));
+    }
     const confirmed = this.decodeLiftOff(await this.readConfig());
     if (confirmed !== value) {
       throw new Error(`The mouse kept a ${String(confirmed ?? "unknown").toLowerCase()} lift-off distance instead of ${value.toLowerCase()}.`);
@@ -351,6 +373,9 @@ export class AtkBitmouseHidClient {
    * Low/Medium/High control.
    */
   async setLiftOffScale(code: number): Promise<number> {
+    if (this.capabilities.liftOff.kind !== "slider") {
+      throw new Error("This mouse offers whole-millimetre lift-off, not a continuous range.");
+    }
     await this.write(bitmouseSetLiftOffRequest(code));
     const config = await this.readConfig();
     const confirmed = config ? bitmouseDecodeLiftOffLevel(config.offsetCalibration) : null;
@@ -364,18 +389,26 @@ export class AtkBitmouseHidClient {
     return code;
   }
 
+  /** [register code, shared name] for each stop the model offers. */
+  private liftOffLevels(): ReadonlyArray<readonly [code: number, name: LiftOffDistance]> {
+    const { stops } = this.capabilities.liftOff;
+    return stops.map((code, index) => [code, liftOffName(index, stops.length)] as const);
+  }
+
+  /** The continuous range, for models whose lift-off is a slider. */
   private liftOffScale(config: BitmouseConfig | null): MouseStatus["liftOffScale"] {
-    if (!config) return null;
+    const { liftOff } = this.capabilities;
+    if (!config || liftOff.kind !== "slider") return null;
     const code = bitmouseDecodeLiftOffLevel(config.offsetCalibration);
     const millimetres = bitmouseLiftOffMillimetres(code);
     if (millimetres === null) return null;
     return {
       value: code,
-      min: BITMOUSE_LIFT_OFF_MIN_CODE,
-      max: BITMOUSE_LIFT_OFF_MAX_CODE,
+      min: liftOff.min,
+      max: liftOff.max,
       millimetres,
-      minMillimetres: bitmouseLiftOffMillimetres(BITMOUSE_LIFT_OFF_MIN_CODE)!,
-      maxMillimetres: bitmouseLiftOffMillimetres(BITMOUSE_LIFT_OFF_MAX_CODE)!,
+      minMillimetres: bitmouseLiftOffMillimetres(liftOff.min)!,
+      maxMillimetres: bitmouseLiftOffMillimetres(liftOff.max)!,
     };
   }
 
@@ -394,6 +427,7 @@ export class AtkBitmouseHidClient {
 
   /** ATK's "Ultra Long Range": more radio range for less battery life. */
   async setLongRangeMode(enabled: boolean): Promise<boolean> {
+    if (!this.capabilities.longRange) throw new Error("This mouse has no long-range mode.");
     await this.write(bitmouseSetFarDistanceRequest(enabled));
     const byte = await this.readAddressByte(BITMOUSE_ADDRESS.farDistance);
     const confirmed = byte === null ? null : byte === 1;
@@ -406,7 +440,9 @@ export class AtkBitmouseHidClient {
 
   async setSensorMode(mode: "Eco" | "High" | "Ultra"): Promise<"Eco" | "High" | "Ultra"> {
     const code = bitmouseEncodeSensorMode(mode);
-    if (code === null) throw new Error(`This mouse does not support a ${mode} sensor mode.`);
+    if (code === null || !this.capabilities.sensorModes.includes(code)) {
+      throw new Error(`This mouse does not support a ${mode} sensor mode.`);
+    }
     await this.write(bitmouseSetSensorModeRequest(code));
     const confirmed = bitmouseDecodeSensorMode(
       await this.readAddressByte(BITMOUSE_ADDRESS.sensorModel) ?? -1,
@@ -420,6 +456,10 @@ export class AtkBitmouseHidClient {
 
   private decodeLiftOff(config: BitmouseConfig | null): LiftOffDistance | null {
     if (!config) return null;
+    if (this.capabilities.liftOff.kind === "millimetres") {
+      const level = bitmouseDecodeLiftOffLevel(config.offsetCalibration);
+      return this.liftOffLevels().find(([code]) => code === level)?.[1] ?? null;
+    }
     const millimetres = bitmouseLiftOffMillimetres(bitmouseDecodeLiftOffLevel(config.offsetCalibration));
     if (millimetres === null) return null;
     if (millimetres < 1) return "Low";
@@ -447,8 +487,11 @@ export class AtkBitmouseHidClient {
   }
 
   async setDebounceTime(milliseconds: number): Promise<number> {
-    if (!Number.isInteger(milliseconds) || milliseconds < 0 || milliseconds > DEBOUNCE_MAX_MS) {
-      throw new Error(`Debounce must be a whole number of milliseconds between 0 and ${DEBOUNCE_MAX_MS}.`);
+    const limit = this.capabilities.debounce;
+    if (!bitmouseLimitAccepts(limit, milliseconds)) {
+      throw new Error(limit.kind === "list"
+        ? `Debounce must be one of ${limit.values.join(", ")} ms on this mouse.`
+        : `Debounce must be a whole number of milliseconds between ${limit.min} and ${limit.max}.`);
     }
     await this.write(bitmouseSetFlagRequest(
       BITMOUSE_COMMAND.setStabilizationTime,
@@ -464,8 +507,11 @@ export class AtkBitmouseHidClient {
   }
 
   async setSleepTimeout(seconds: number): Promise<number> {
-    if (!Number.isInteger(seconds) || seconds < SLEEP_MIN_SECONDS || seconds > SLEEP_MAX_SECONDS) {
-      throw new Error(`The sleep timeout must be between ${SLEEP_MIN_SECONDS} and ${SLEEP_MAX_SECONDS} seconds.`);
+    const limit = this.capabilities.sleep;
+    if (!bitmouseLimitAccepts(limit, seconds)) {
+      throw new Error(limit.kind === "list"
+        ? `The sleep timeout must be one of ${limit.values.join(", ")} seconds on this mouse.`
+        : `The sleep timeout must be between ${limit.min} and ${limit.max} seconds.`);
     }
     await this.write(bitmouseSetSleepRequest(seconds));
     const confirmed = (await this.readConfig())?.sleepSeconds;
@@ -563,6 +609,43 @@ export class AtkBitmouseHidClient {
     }).catch(() => null);
     const identity = reply ? bitmouseDecodeCidMid(reply.payload) : null;
     return identity ? `${identity.cid},${identity.mid}` : null;
+  }
+
+  /**
+   * A receiver shared by several NearLink mice proves nothing about the mouse
+   * behind it, so the entry's tables apply only once the mouse says it is the
+   * model the entry describes. Checked once per open device.
+   */
+  private async requireExpectedMouse(): Promise<void> {
+    if (!this.product?.sharedReceiver || this.identityConfirmed) return;
+    const actual = await this.readCidMid();
+    if (actual === null) throw new Error("The mouse did not answer — it may be asleep or out of range.");
+    if (actual !== this.product.cidMid) {
+      throw new Error(`This receiver is paired with a different mouse (model ${actual}), not a ${this.product.name}.`);
+    }
+    this.identityConfirmed = true;
+  }
+
+  /**
+   * Switches the onboard profile (1-based, as the shared selector counts).
+   * Each profile has its own settings, so everything cached is dropped and the
+   * next readStatus reads the new profile in full.
+   */
+  async setProfile(oneBased: number): Promise<number> {
+    const count = this.capabilities.profiles;
+    if (!count) throw new Error("This mouse has no selectable profiles.");
+    if (!Number.isInteger(oneBased) || oneBased < 1 || oneBased > count) {
+      throw new Error(`A profile number runs 1 to ${count}.`);
+    }
+    await this.write(bitmouseSetProfileRequest(oneBased - 1));
+    await delay(PROFILE_SETTLE_MS);
+    const confirmed = (await this.readConfig())?.profile;
+    if (confirmed !== oneBased - 1) {
+      throw new Error(`The mouse stayed on profile ${(confirmed ?? 0) + 1} instead of ${oneBased}.`);
+    }
+    this.lastStatus = null;
+    this.dpiBlock = null;
+    return oneBased;
   }
 
   /** True when the mouse identifies as the product its USB id claims. */

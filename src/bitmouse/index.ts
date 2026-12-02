@@ -50,6 +50,7 @@ export const BITMOUSE_TARGET = {
 } as const;
 
 export const BITMOUSE_COMMAND = {
+  setProfile: 10,
   setReportRate: 1,
   setDpi: 2,
   setSilentHeight: 3,
@@ -78,6 +79,7 @@ export const BITMOUSE_COMMAND = {
  * copied rather than derived.
  */
 export const BITMOUSE_LENGTHS = {
+  setProfile: [3, 1],
   setReportRate: [3, 1],
   setDpi: [12, 10],
   setSilentHeight: [4, 2],
@@ -278,6 +280,15 @@ export interface BitmouseConfig {
   profile: number;
   configVersion: number;
   pollingRateHz: number | null;
+  /**
+   * Payload byte 3, the first lift-off argument (the vendor software calls it
+   * "height"). Its purpose is unknown. The mouse stores whatever is written to it
+   * (memory 0x0045) and nothing else readable reacts, and it differs by profile on
+   * a VXE R1 NK (0 in profile 0, 1 in profiles 1 to 3), so a lift-off write sends
+   * back the value it read. It is not the 16-bit "DPI value" the vendor field map
+   * reads from bytes 3-4.
+   */
+  unknownParam: number;
   silentHeight: number;
   offsetCalibration: number;
   motionSync: boolean;
@@ -299,6 +310,7 @@ export function bitmouseDecodeConfig(payload: Uint8Array): BitmouseConfig | null
     profile: payload[0]!,
     configVersion: payload[1]!,
     pollingRateHz: bitmouseDecodePollingRate(payload[2]!),
+    unknownParam: payload[3]!,
     silentHeight: payload[4]!,
     offsetCalibration: payload[5]!,
     motionSync: payload[6] === 1,
@@ -374,6 +386,57 @@ export function bitmouseDecodeDpiBlock(bytes: Uint8Array | readonly number[]): B
   return { currentIndex: bytes[0]!, stageCount: bytes[1]!, stages };
 }
 
+/**
+ * A setting whose valid values are either a fixed list or a whole-number range.
+ * A range may carry the values a UI should offer; they are suggestions, and any
+ * whole number in the range is still accepted.
+ */
+export type BitmouseLimit =
+  | { kind: "list"; values: readonly number[] }
+  | { kind: "range"; min: number; max: number; suggested?: readonly number[] };
+
+export function bitmouseLimitAccepts(limit: BitmouseLimit, value: number): boolean {
+  if (!Number.isInteger(value)) return false;
+  return limit.kind === "list" ? limit.values.includes(value) : value >= limit.min && value <= limit.max;
+}
+
+/** The values to offer: the list itself, or a range's suggestions. */
+export function bitmouseLimitOptions(limit: BitmouseLimit): readonly number[] {
+  return limit.kind === "list" ? limit.values : limit.suggested ?? [];
+}
+
+export function bitmouseLimitMax(limit: BitmouseLimit): number {
+  return limit.kind === "list" ? Math.max(...limit.values) : limit.max;
+}
+
+/**
+ * Lift-off as the sensor takes it. Both kinds write `[unknownParam, level - 1]`;
+ * they differ in what a level means.
+ *
+ * - `slider`: tenths of a millimetre offset by six (code 1 = 0.7 mm), a
+ *   continuous range of which the shared control offers three `stops`.
+ * - `millimetres`: the level is the millimetre itself, and the `stops` are the
+ *   only heights the model offers.
+ */
+export type BitmouseLiftOff =
+  | { kind: "slider"; min: number; max: number; stops: readonly number[] }
+  | { kind: "millimetres"; stops: readonly number[] };
+
+/** What a model can do. Every product states all of it; nothing is inherited. */
+export interface BitmouseCapabilities {
+  liftOff: BitmouseLiftOff;
+  /** Sensor-mode codes the model accepts (see BITMOUSE_SENSOR_MODES). */
+  sensorModes: readonly number[];
+  /** Sensor sleep timeout, in seconds. */
+  sleep: BitmouseLimit;
+  /** Button debounce, in milliseconds. */
+  debounce: BitmouseLimit;
+  /** Onboard profiles `setProfile` can select; 0 when the model offers no selector. */
+  profiles: number;
+  /** Whether the model has a long-range (far distance) setting. */
+  longRange: boolean;
+}
+
 export interface BitmouseProduct {
   name: string;
   /** True for a receiver, which relays configuration to the mouse on target 1. */
@@ -381,16 +444,73 @@ export interface BitmouseProduct {
   sensor: keyof typeof BITMOUSE_DPI_RANGES;
   /** The cid,mid pair the mouse answers with, for confirming the model. */
   cidMid: string;
+  /** Name the receiver is shown as, when it is not a 2.4 GHz one. */
+  receiverName?: string;
+  /**
+   * The receiver's USB id is shared with other mice, so the mouse behind it
+   * has to answer with `cidMid` before this entry's capabilities are trusted.
+   */
+  sharedReceiver?: boolean;
+  capabilities: BitmouseCapabilities;
 }
+
+/**
+ * ATK ZERO. Debounce and sleep accept any whole number in their range: debounce
+ * is a raw byte with no documented ceiling (15 ms matches the rest of the ATK
+ * range) and only 4 and 8 ms have been exercised on hardware. The listed sleep
+ * timeouts are the values a UI offers, not the only ones accepted.
+ */
+const ATK_ZERO: BitmouseProduct = {
+  name: "ATK ZERO",
+  receiver: false,
+  sensor: "PAW3950Ultra",
+  cidMid: "1,1",
+  capabilities: {
+    liftOff: { kind: "slider", min: 1, max: 11, stops: [1, 4, 11] },
+    sensorModes: [0, 4, 5],
+    sleep: { kind: "range", min: 30, max: 0xffff, suggested: [30, 60, 120, 300, 600, 1800] },
+    debounce: { kind: "range", min: 0, max: 15 },
+    profiles: 0,
+    longRange: true,
+  },
+};
+
+/**
+ * VXE R1 NK (PAW3395SE), on its cable (`373b:124c`) and behind the NearLink
+ * receiver. Traces: captures/vxe-r1-nk; notes: docs/vxe-r1-nk-testing.md. The
+ * vendor's model table switches off the "competitive max" sensor mode, long-range
+ * mode and sensor angle.
+ */
+const VXE_R1_NK: BitmouseProduct = {
+  name: "VXE R1 NK",
+  receiver: false,
+  sensor: "PAW3395SE",
+  cidMid: "2,8",
+  capabilities: {
+    liftOff: { kind: "millimetres", stops: [1, 2] },
+    sensorModes: [0, 4],
+    sleep: { kind: "list", values: [30, 60, 120, 180, 300, 1200, 1500, 1800] },
+    debounce: { kind: "list", values: [1, 2, 4, 8, 15, 20] },
+    profiles: 4,
+    longRange: false,
+  },
+};
 
 /**
  * Products confirmed on hardware. The vendor software drives many more models
  * over this protocol; each one needs its own hardware check before it is added.
  */
 export const BITMOUSE_PRODUCTS: ReadonlyMap<number, BitmouseProduct> = new Map([
-  [0x1154, { name: "ATK ZERO", receiver: false, sensor: "PAW3950Ultra", cidMid: "1,1" }],
-  [0x1155, { name: "ATK ZERO", receiver: true, sensor: "PAW3950Ultra", cidMid: "1,1" }],
-] as const);
+  [0x1154, ATK_ZERO],
+  [0x1155, { ...ATK_ZERO, receiver: true }],
+  [0x124c, VXE_R1_NK],
+  // Every NearLink mouse of the family enumerates behind this id, so the driver
+  // reads the mouse's cid,mid before trusting the entry.
+  [0x1216, { ...VXE_R1_NK, receiver: true, receiverName: "NearLink receiver", sharedReceiver: true }],
+]);
+
+/** What the driver assumes for a device missing from the table. */
+export const BITMOUSE_DEFAULT_CAPABILITIES: BitmouseCapabilities = ATK_ZERO.capabilities;
 
 export const BITMOUSE_PRODUCT_IDS: readonly number[] = [...BITMOUSE_PRODUCTS.keys()];
 
@@ -401,12 +521,26 @@ export interface BitmouseDpiRange {
   segments: ReadonlyArray<{ until: number; step: number }>;
 }
 
-/** Sensor DPI ranges, as the vendor configurator states them. */
+/**
+ * Sensor DPI ranges, as the vendor configurator states them. A stage accepts any
+ * whole number between `min` and `max`; the step `segments` only shape the values
+ * a UI offers (see bitmouseDpiOptions).
+ */
 export const BITMOUSE_DPI_RANGES = {
   PAW3950Ultra: {
     min: 10,
     max: 42000,
     segments: [{ until: 10000, step: 10 }, { until: 30000, step: 50 }, { until: 42001, step: 100 }],
+  },
+  /**
+   * Sensor table of the VXE R1 NK, as the vendor tool states it. The firmware
+   * stores any whole number it is given and clamps values above 18000 to 18000;
+   * the 200 floor comes from the vendor's table, not from the firmware.
+   */
+  PAW3395SE: {
+    min: 200,
+    max: 18000,
+    segments: [{ until: 18001, step: 50 }],
   },
 } as const satisfies Record<string, BitmouseDpiRange>;
 
@@ -484,14 +618,23 @@ export function bitmouseSetSleepRequest(seconds: number): BitmouseRequest {
 }
 
 /** Lift-off and its calibration byte share one command. */
-export function bitmouseSetSilentHeightRequest(height: number, offsetCalibration: number): BitmouseRequest {
+export function bitmouseSetSilentHeightRequest(unknownParam: number, offsetCalibration: number): BitmouseRequest {
   const [paramLen, cmdLen] = BITMOUSE_LENGTHS.setSilentHeight;
   return {
     commandId: BITMOUSE_COMMAND.setSilentHeight,
     paramLen,
     cmdLen,
-    payload: [height & 0xff, offsetCalibration & 0xff],
+    payload: [unknownParam & 0xff, offsetCalibration & 0xff],
   };
+}
+
+/** Selects an onboard profile; the config block's byte 0 reads it back. */
+export function bitmouseSetProfileRequest(profile: number): BitmouseRequest {
+  if (!Number.isInteger(profile) || profile < 0 || profile > 0xff) {
+    throw new Error("A profile number is a zero-based byte.");
+  }
+  const [paramLen, cmdLen] = BITMOUSE_LENGTHS.setProfile;
+  return { commandId: BITMOUSE_COMMAND.setProfile, paramLen, cmdLen, payload: [profile] };
 }
 
 /** A single-byte flag write: motion sync, ripple control, linear correction. */

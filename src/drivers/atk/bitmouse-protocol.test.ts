@@ -18,20 +18,26 @@ import {
   bitmouseDecodeSensorMode,
   bitmouseDpiOptions,
   bitmouseEnabledStages,
+  bitmouseLimitAccepts,
+  bitmouseLimitMax,
+  bitmouseLimitOptions,
   bitmouseEncodePollingRate,
   bitmouseEncodeRequest,
   bitmouseEncodeSensorMode,
   bitmouseSetDpiRequest,
   bitmouseSetFarDistanceRequest,
   bitmouseSetLiftOffRequest,
+  bitmouseSetProfileRequest,
   bitmouseSetSensorModeRequest,
   bitmouseSetSleepRequest,
   BITMOUSE_COMMAND,
   BITMOUSE_COMMAND_CODE,
+  BITMOUSE_DEFAULT_CAPABILITIES,
   BITMOUSE_ADDRESS,
   BITMOUSE_DPI_RANGES,
   BITMOUSE_FRAME_LENGTH,
   BITMOUSE_LENGTHS,
+  BITMOUSE_PRODUCTS,
   BITMOUSE_TARGET,
 } from "@openmouse/protocol/bitmouse";
 
@@ -130,6 +136,7 @@ test("the config block decodes a captured ATK ZERO reply", () => {
     profile: 0,
     configVersion: 0,
     pollingRateHz: 2000,
+    unknownParam: 0,
     silentHeight: 0,
     offsetCalibration: 0,
     motionSync: true,
@@ -322,4 +329,79 @@ test("long-range mode is a one-byte write read back from its own address", () =>
   assert.equal(on[5], BITMOUSE_COMMAND.setFarDistance);
   assert.equal(on[7], 1);
   assert.equal(off[7], 0);
+});
+
+test("the VXE R1 NK is listed on its cable id and behind the shared NearLink receiver id", () => {
+  const wired = BITMOUSE_PRODUCTS.get(0x124c);
+  const receiver = BITMOUSE_PRODUCTS.get(0x1216);
+
+  assert.equal(wired?.name, "VXE R1 NK");
+  assert.equal(wired?.receiver, false);
+  assert.equal(wired?.sharedReceiver, undefined);
+  assert.equal(wired?.sensor, "PAW3395SE");
+  assert.equal(wired?.cidMid, "2,8");
+  assert.equal(receiver?.receiver, true);
+  assert.equal(receiver?.sharedReceiver, true, "other NearLink mice use this receiver id");
+  assert.equal(receiver?.cidMid, "2,8");
+  assert.equal(wired?.capabilities.longRange, false);
+  assert.equal(wired?.capabilities.profiles, 4);
+});
+
+test("a PAW3395SE steps in 50 DPI from 200 to 18000", () => {
+  const options = bitmouseDpiOptions(BITMOUSE_DPI_RANGES.PAW3395SE);
+
+  assert.equal(options[0], 200);
+  assert.equal(options[1], 250);
+  assert.equal(options[options.length - 1], 18000);
+  assert.equal(options.length, 357);
+  assert.ok(options.includes(3150));
+  assert.ok(!options.includes(3175));
+});
+
+test("selecting a profile is a zero-based single byte", () => {
+  assert.deepEqual(bitmouseSetProfileRequest(2), {
+    commandId: BITMOUSE_COMMAND.setProfile,
+    paramLen: 3,
+    cmdLen: 1,
+    payload: [2],
+  });
+  const frame = bitmouseEncodeRequest(bitmouseSetProfileRequest(1));
+  assert.deepEqual([frame[2], frame[5], frame[6], frame[7]], [3, 0x0a, 1, 1]);
+  assert.throws(() => bitmouseSetProfileRequest(-1));
+  assert.throws(() => bitmouseSetProfileRequest(1.5));
+});
+
+test("every product states its whole capability block, and the ZERO states its limits", () => {
+  for (const [, product] of BITMOUSE_PRODUCTS) {
+    const { capabilities } = product;
+    assert.ok(capabilities.liftOff.stops.length >= 2 && capabilities.liftOff.stops.length <= 3, product.name);
+    assert.ok(capabilities.sensorModes.length >= 1, product.name);
+    assert.ok(Number.isInteger(capabilities.profiles) && capabilities.profiles >= 0, product.name);
+  }
+
+  const zero = BITMOUSE_PRODUCTS.get(0x1154)!.capabilities;
+  assert.equal(BITMOUSE_PRODUCTS.get(0x1155)!.capabilities, zero, "cable and receiver share the model's capabilities");
+  assert.deepEqual(zero.liftOff, { kind: "slider", min: 1, max: 11, stops: [1, 4, 11] });
+  assert.deepEqual(zero.sensorModes, [0, 4, 5]);
+  assert.deepEqual(zero.sleep, { kind: "range", min: 30, max: 0xffff, suggested: [30, 60, 120, 300, 600, 1800] });
+  assert.deepEqual(zero.debounce, { kind: "range", min: 0, max: 15 });
+  assert.equal(zero.profiles, 0);
+  assert.equal(zero.longRange, true);
+  assert.equal(BITMOUSE_DEFAULT_CAPABILITIES, zero);
+});
+
+test("a limit is a list or a range, and a range's suggestions are only offered", () => {
+  const list = { kind: "list", values: [1, 2, 4] } as const;
+  const range = { kind: "range", min: 30, max: 100, suggested: [30, 60] } as const;
+
+  assert.ok(bitmouseLimitAccepts(list, 2));
+  assert.ok(!bitmouseLimitAccepts(list, 3));
+  assert.ok(bitmouseLimitAccepts(range, 45), "any whole number in the range");
+  assert.ok(!bitmouseLimitAccepts(range, 101));
+  assert.ok(!bitmouseLimitAccepts(range, 45.5));
+  assert.deepEqual([...bitmouseLimitOptions(list)], [1, 2, 4]);
+  assert.deepEqual([...bitmouseLimitOptions(range)], [30, 60]);
+  assert.deepEqual([...bitmouseLimitOptions({ kind: "range", min: 0, max: 15 })], []);
+  assert.equal(bitmouseLimitMax(list), 4);
+  assert.equal(bitmouseLimitMax(range), 100);
 });
